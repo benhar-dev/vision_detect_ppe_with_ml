@@ -1,0 +1,20 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="TextColorFor" Id="{115c92e9-934f-4c80-ba8b-1eda605ce0f9}" SpecialFunc="None">
+    <Declaration><![CDATA[FUNCTION TextColorFor : TcVnVector4_LREAL
+VAR_INPUT
+    aBackground : TcVnVector4_LREAL;
+END_VAR
+VAR CONSTANT
+    BLACK : TcVnVector4_LREAL := [0.0, 0.0, 0.0, 255.0];
+    WHITE : TcVnVector4_LREAL := [255.0, 255.0, 255.0, 255.0];
+END_VAR]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[IF 0.299 * aBackground[0] + 0.587 * aBackground[1] + 0.114 * aBackground[2] >= 128 THEN
+    TextColorFor := BLACK;
+ELSE
+    TextColorFor := WHITE;
+END_IF]]></ST>
+    </Implementation>
+  </POU>
+</TcPlcObject>

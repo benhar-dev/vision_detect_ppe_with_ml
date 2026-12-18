@@ -1,0 +1,23 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="FormatScore" Id="{6beeb26f-7296-4605-9e0d-15c02bdad019}" SpecialFunc="None">
+    <Declaration><![CDATA[FUNCTION FormatScore : STRING
+VAR_INPUT
+    score : REAL; // 0..1
+END_VAR
+VAR
+    hundredths : DINT;
+END_VAR
+]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[hundredths := LIMIT(0, REAL_TO_DINT(score * 100), 100);
+FormatScore := CONCAT(DINT_TO_STRING(hundredths / 100), '.');
+
+IF hundredths MOD 100 < 10 THEN
+    FormatScore := CONCAT(FormatScore, '0');
+END_IF
+
+FormatScore := CONCAT(FormatScore, DINT_TO_STRING(hundredths MOD 100));]]></ST>
+    </Implementation>
+  </POU>
+</TcPlcObject>

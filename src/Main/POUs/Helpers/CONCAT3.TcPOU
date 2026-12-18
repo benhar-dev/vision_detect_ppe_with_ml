@@ -1,0 +1,18 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="CONCAT3" Id="{008d0b35-89e3-4529-ba59-62d593a5da7f}" SpecialFunc="None">
+    <Declaration><![CDATA[FUNCTION CONCAT3 : STRING
+VAR_INPUT
+	STR1 : STRING(255);
+    STR2 : STRING(255);
+	STR3 : STRING(255);
+END_VAR
+VAR
+END_VAR
+]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[CONCAT3 := CONCAT(STR1, STR2);
+CONCAT3 := CONCAT(CONCAT3, STR3);]]></ST>
+    </Implementation>
+  </POU>
+</TcPlcObject>

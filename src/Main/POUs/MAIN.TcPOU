@@ -1,0 +1,452 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="MAIN" Id="{53c5c951-327a-4c44-9587-f64332ee4f2c}" SpecialFunc="None">
+    <Declaration><![CDATA[PROGRAM MAIN
+VAR CONSTANT 
+
+	// File setup   
+	IMAGE_FILE_PATH : STRING(255) := 'C:\temp\ppe-demo.png';
+	MODEL_FILE_PATH : STRING(255) := 'C:\temp\ppe-demo.onnx';
+	
+	// Model setup
+    MODEL_INPUT_WIDTH : UDINT := 640; // the model takes a 640 x 640 image
+	MODEL_INPUT_HEIGHT : UDINT := 640; // the model takes a 640 x 640 image
+    SCORE_THRESHOLD : REAL  := 0.25; // ignore detections less confident than this
+    OVERLAP_THRESHOLD : REAL  := 0.45; // NMS: boxes of one class overlapping more than this are merged
+    LABEL_HEIGHT : DINT  := 21; // height of the text tag drawn on each box, in pixels
+	
+	// Yolo Details
+	MODEL_BATCH_SIZE      : UDINT := 1;
+    MODEL_CLASS_COUNT     : UDINT := 14;
+    MODEL_BOX_ATTRIBUTES  : UDINT := 4;
+    MODEL_CANDIDATE_COUNT : UDINT := 8400;
+
+    MODEL_ATTRIBUTE_COUNT : UDINT := MODEL_BOX_ATTRIBUTES + MODEL_CLASS_COUNT;
+	
+END_VAR
+VAR
+
+    // ---------- Loading ----------
+    readImageFromFile : FB_VN_ReadImage;
+	cameraImage : ITcVnImage; 
+    readModelFromFile : FB_VN_ReadNeuralNetwork;
+	model : ITcVnNeuralNetwork; 
+	modelShape : TcVnArray33_UDINT;
+
+    // ---------- Pre-processing ----------
+    hr : HRESULT;
+    pixelFormat : TcVnPixelFormat;
+    imageWidth : UDINT;
+    imageHeight : UDINT;
+    rgbImage : ITcVnImage; // 3-channel copy of the image
+    resizedImage : ITcVnImage; // letterboxed to 640 x 640
+	yoloPaddingColor : TcVnVector4_LREAL := [114.0, 114.0, 114.0, 0.0];
+    floatingPointImage : ITcVnImage; // REAL pixels scaled to 0..1
+    nchwImage : ITcVnImage; // NCHW formatted data, ready for the model
+    
+    // ---------- Inference ----------
+    modelResultData : ITcVnImage;
+
+    // ---------- Decoding ----------
+	fImageWidth : REAL;
+    fImageHeight : REAL;
+    fScale : REAL;
+    fPaddingX : REAL;
+    fPaddingY : REAL;
+    imageInfoArray : TcVnArray33_UDINT;
+	modelOutputShapeOk : BOOL;	
+	modelOutputArray : ARRAY [
+		0..MODEL_BATCH_SIZE - 1,
+		0..MODEL_ATTRIBUTE_COUNT - 1,
+		0..MODEL_CANDIDATE_COUNT - 1
+	] OF REAL;
+	modelOutputBufferSize : ULINT;
+	modelOutputPixelFormat : TcVnPixelFormat;
+	candidateBoxes : ITcVnContainer;
+    candidateScores : ITcVnContainer;
+    candidateClasses : ITcVnContainer;
+	detectionBoxes : ITcVnContainer;
+    detectionScores : ITcVnContainer;
+    detectionClasses : ITcVnContainer;
+    candidateIndex : UDINT;
+    classIndex : UDINT;	
+	classScore : REAL;
+    bestScore : REAL;	
+	bestScoringClass : UDINT;
+	locatedBoxCenterX : REAL;
+    locatedBoxCenterY : REAL;
+    locatedBoxWidth : REAL;
+    locatedBoxHeight : REAL;
+    actualBoxX1 : REAL;
+    actualBoxY1 : REAL;
+    actualBoxX2 : REAL;
+    actualBoxY2 : REAL;
+	actualBoxAsRectangle : TcVnRectangle_DINT;
+	keptIndices : ITcVnContainer;
+    keptCount : ULINT;
+	k : ULINT;
+	keptIndex : DINT;
+	keptScore : REAL;
+	keptRectangle : TcVnRectangle_DINT;
+	keptClass : DINT;
+	detectionsFoundCount : ULINT;
+	
+    // ---------- Drawing ----------
+	annotatedImage : ITcVnImage;
+	detectedBox : TcVnRectangle_DINT;
+	detectedScore : REAL;
+	detectedClass : DINT;
+	boxColor : TcVnVector4_LREAL;
+	colorPalette : ARRAY [0..13] OF TcVnVector4_LREAL := [
+		[255.0, 000.0, 255.0, 255.0], //  0 Fall-Detected   MAGENTA
+		[050.0, 205.0, 050.0, 255.0], //  1 Gloves          LIME_GREEN
+		[000.0, 255.0, 255.0, 255.0], //  2 Goggles         AQUA
+		[173.0, 255.0, 047.0, 255.0], //  3 Hardhat         GREEN_YELLOW
+		[255.0, 255.0, 000.0, 255.0], //  4 Ladder          YELLOW
+		[000.0, 250.0, 154.0, 255.0], //  5 Mask            MEDIUM_SPRING_GREEN
+		[255.0, 140.0, 000.0, 255.0], //  6 NO-Gloves       DARK_ORANGE
+		[255.0, 020.0, 147.0, 255.0], //  7 NO-Goggles      DEEP_PINK
+		[255.0, 000.0, 000.0, 255.0], //  8 NO-Hardhat      RED
+		[220.0, 020.0, 060.0, 255.0], //  9 NO-Mask         CRIMSON
+		[255.0, 069.0, 000.0, 255.0], // 10 NO-Safety Vest  ORANGE_RED
+		[255.0, 255.0, 255.0, 255.0], // 11 Person          WHITE
+		[147.0, 112.0, 219.0, 255.0], // 12 Safety Cone     MEDIUM_PURPLE
+		[000.0, 191.0, 255.0, 255.0]  // 13 Safety Vest     DEEP_SKY_BLUE
+	];
+	textColour : TcVnVector4_LREAL;
+    boxLabel : STRING;	
+    labels : ARRAY [0..13] OF STRING := [
+		'Fall-Detected', 
+		'Gloves', 
+		'Goggles', 
+		'Hardhat', 
+		'Ladder', 
+		'Mask', 
+		'NO-Gloves',	
+		'NO-Goggles', 
+		'NO-Hardhat', 
+		'NO-Mask', 
+		'NO-Safety Vest', 
+		'Person', 
+		'Safety Cone', 
+		'Safety Vest'
+	];
+	labelX : UDINT;
+	labelY : UDINT;
+    annotatedDisplayImage : ITcVnDisplayableImage;
+	
+END_VAR]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[// =====================================================================================
+// LOAD THE IMAGE AND THE MODEL
+// =====================================================================================
+readImageFromFile(sFilePath := IMAGE_FILE_PATH, ipDestImage := cameraImage, bRead := TRUE, nTimeout := T#500MS);
+IF readImageFromFile.bBusy OR readImageFromFile.bError OR cameraImage = 0 THEN
+    RETURN;
+END_IF
+
+readModelFromFile(sFilePath := MODEL_FILE_PATH, ipDestNeuralNetwork := model, aInputShape := modelShape, bRead := TRUE, nTimeout := T#60S);
+IF readModelFromFile.bBusy OR readModelFromFile.bError OR Model = 0 THEN
+    RETURN;
+END_IF
+
+// =====================================================================================
+// PREPARE THE MODEL INPUT
+// =====================================================================================
+
+// First collect the image information so a decision can be made (this is not needed if you are providing from a camera as you'll know the image shape already)
+hr := F_VN_GetPixelFormat(ipImage := cameraImage, stPixelFormat := pixelFormat, hrPrev := S_OK);
+hr := F_VN_GetImageWidth(ipImage := cameraImage, nWidth := imageWidth, hrPrev := hr);
+hr := F_VN_GetImageHeight(ipImage := cameraImage, nHeight := imageHeight, hrPrev := hr);
+
+// Decide if the image needs a color space correction to RGB
+CASE pixelFormat.nChannels OF
+    1: hr := F_VN_ConvertColorSpace(ipSrcImage := cameraImage, ipDestImage := rgbImage, eTransform := ETcVnColorSpaceTransform.TCVN_CST_GRAY_TO_RGB, hrPrev := hr);
+    3: hr := F_VN_CopyImage(ipSrcImage := cameraImage, ipDestImage := rgbImage, hrPrev := hr);
+    4: hr := F_VN_ConvertColorSpace(ipSrcImage := cameraImage, ipDestImage := rgbImage, eTransform := ETcVnColorSpaceTransform.TCVN_CST_RGBA_TO_RGB, hrPrev := hr);
+ELSE
+    RETURN;
+END_CASE
+
+// Resize the image to fit the models input size
+hr := F_VN_ResizeImageExp(
+    ipSrcImage := rgbImage,
+    ipDestImage := resizedImage,
+    nWidth := MODEL_INPUT_WIDTH,
+    nHeight := MODEL_INPUT_HEIGHT,
+    eInterpolationType := ETcVnInterpolationType.TCVN_IT_BILINEAR,
+    ePaddingMode := ETcVnPaddingMode.TCVN_PM_LETTERBOX,
+    aBorderValue := yoloPaddingColor,
+    hrPrev := hr);
+
+// Convert the image from 0..255, to 0..1 to fit the models input type
+hr := F_VN_ConvertElementTypeExp(
+    ipSrcImage := resizedImage,
+    ipDestImage := floatingPointImage,
+    eElementType := ETcVnElementType.TCVN_ET_REAL,
+    fScaleFactor := 1.0 / 255.0, 
+    fDelta := 0.0,
+    hrPrev := hr);
+
+
+// Reorder the pixels for the model: from interleaved (R,G,B,R,G,B...) to planar (all R, then all G, then all B), adding a batch dimension of 1.
+// We do this as the model gives the [1, 3, 640, 640] tensor shown as the model's input in Netron. [n, c, h, w] = [batch, channels, height, width]
+hr := F_VN_ConvertDataLayout(
+	ipSrcImage := floatingPointImage, 
+	ipDestImage := nchwImage, 
+	nSrcDataLayout := ETcVnDataLayout.TCVN_DL_DEFAULT, 
+	nDestDataLayout := ETcVnDataLayout.TCVN_DL_4D_NCHW , 
+	hrPrev := hr);
+
+// =====================================================================================
+// RUN THE MODEL
+// =====================================================================================
+
+// Run the model (This is synchronous so can take a while)
+hr := F_VN_ExecuteNeuralNetwork(ipNeuralNetwork := model, ipSrcImage := nchwImage, ipDestImage := modelResultData, hrPrev := hr);
+
+// =====================================================================================
+// DECODE THE DETECTIONS
+// =====================================================================================
+
+// The output holds one column per anchor (8400 for a 640 input), each with [cx, cy, w, h, score of class 0, score of class 1, ...]. Some exports store it
+// transposed. For each anchor: pick the best class, keep it if it clears the threshold, turn the box from the 640 x 640 letterbox back into source-image
+// pixels, then run non-max suppression to remove duplicate boxes.
+
+// scale and padding the letterbox added, so we can use it to reverse the effect on the output.
+fImageWidth  := UDINT_TO_REAL(imageWidth);
+fImageHeight  := UDINT_TO_REAL(imageHeight);
+fScale := MIN(UDINT_TO_REAL(MODEL_INPUT_WIDTH) / fImageWidth, UDINT_TO_REAL(MODEL_INPUT_HEIGHT) / fImageHeight);
+fPaddingX  := (UDINT_TO_REAL(MODEL_INPUT_WIDTH) - fImageWidth * fScale) / 2;
+fPaddingY  := (UDINT_TO_REAL(MODEL_INPUT_HEIGHT) - fImageHeight * fScale) / 2;
+
+// Reset the detection count so failed inference cannot leave stale results.
+detectionsFoundCount := 0;
+
+// Validate the output tensor dimensions.
+hr := F_VN_GetLayoutInfo(
+    ipImage := modelResultData,
+    aLayoutInfo := imageInfoArray,
+    hrPrev := hr
+);
+
+// Quick check to make sure the output tensor is the shape we expected. [1, 18, 8400]
+modelOutputShapeOk := SUCCEEDED(hr)
+    AND imageInfoArray[0] = 3
+    AND imageInfoArray[1] = MODEL_BATCH_SIZE
+    AND imageInfoArray[2] = MODEL_ATTRIBUTE_COUNT
+    AND imageInfoArray[3] = MODEL_CANDIDATE_COUNT;
+
+IF NOT modelOutputShapeOk THEN
+    RETURN;
+END_IF
+
+// Ensure the output data tensor contains 32-bit floating-point values.
+hr := F_VN_GetPixelFormat(
+    ipImage := modelResultData,
+    stPixelFormat := modelOutputPixelFormat,
+    hrPrev := hr
+);
+
+IF FAILED(hr)
+    OR NOT modelOutputPixelFormat.bFloat
+    OR modelOutputPixelFormat.nElementSize <> 32 THEN
+    RETURN;
+END_IF
+
+// Determine the required memory size.
+hr := F_VN_ExportImageSize(
+    ipImage := modelResultData,
+    nBufferSize := modelOutputBufferSize,
+    hrPrev := hr
+);
+
+// Ensure the destination array matches the tensor size.
+IF FAILED(hr) OR modelOutputBufferSize <> SIZEOF(modelOutputArray) THEN
+    RETURN;
+END_IF
+
+// Copy the output tensor directly into the PLC array.
+hr := F_VN_ExportImage(
+    ipImage := modelResultData,
+    pBuffer := ADR(modelOutputArray),
+    nBufferSize := SIZEOF(modelOutputArray),
+    hrPrev := hr
+);
+
+IF SUCCEEDED(hr) THEN
+
+    // The output is [1, 18, 8400]: 18 rows of 8400 values each.
+    // rows 0-3  : cx, cy, w, h of every candidate (in 640-input pixels)
+    // rows 4-17 : one score per class for every candidate
+    // So value c of candidate i is at pValue[c * NUM_ANCHORS + i].
+
+    hr := F_VN_CreateContainer(ipContainer := candidateBoxes, nTypeGuid := ContainerType_Vector_TcVnRectangle_DINT, nElementNum := 0, hrPrev := hr);
+    hr := F_VN_CreateContainer(ipContainer := candidateScores, nTypeGuid := ContainerType_Vector_REAL, nElementNum := 0, hrPrev := hr);
+    hr := F_VN_CreateContainer(ipContainer := candidateClasses, nTypeGuid := ContainerType_Vector_DINT, nElementNum := 0, hrPrev := hr);
+
+	hr := F_VN_CreateContainer(ipContainer := detectionBoxes, nTypeGuid := ContainerType_Vector_TcVnRectangle_DINT, nElementNum := 0, hrPrev := hr);
+	hr := F_VN_CreateContainer(ipContainer := detectionScores, nTypeGuid := ContainerType_Vector_REAL, nElementNum := 0, hrPrev := hr);
+	hr := F_VN_CreateContainer(ipContainer := detectionClasses, nTypeGuid := ContainerType_Vector_DINT, nElementNum := 0, hrPrev := hr);
+	
+    // collect every candidate that clears the score threshold
+    FOR candidateIndex := 0 TO MODEL_CANDIDATE_COUNT - 1 DO
+
+		bestScore := -1.0;
+		bestScoringClass := 0;
+	
+		FOR classIndex := 0 TO MODEL_CLASS_COUNT - 1 DO
+	
+			classScore := modelOutputArray[
+				0,
+				MODEL_BOX_ATTRIBUTES + classIndex,
+				candidateIndex
+			];
+	
+			IF classScore > bestScore THEN
+				bestScore := classScore;
+				bestScoringClass := classIndex;
+			END_IF
+	
+		END_FOR
+		
+		// we only process the box if it's equal or better than our score threshold
+        IF bestScore >= SCORE_THRESHOLD THEN 
+			
+			// get the box dimensions.  (the 0..3 parts of the anchor data)
+			locatedBoxCenterX := modelOutputArray[0, 0, candidateIndex];
+			locatedBoxCenterY := modelOutputArray[0, 1, candidateIndex];
+			locatedBoxWidth   := modelOutputArray[0, 2, candidateIndex];
+			locatedBoxHeight  := modelOutputArray[0, 3, candidateIndex];
+
+            // centre/size -> corners, undo the letterbox, clip to the source image
+            actualBoxX1 := LIMIT(0.0, (locatedBoxCenterX - locatedBoxWidth / 2 - fPaddingX) / fScale, fImageWidth);
+            actualBoxY1 := LIMIT(0.0, (locatedBoxCenterY - locatedBoxHeight / 2 - fPaddingY) / fScale, fImageHeight);
+            actualBoxX2 := LIMIT(0.0, (locatedBoxCenterX + locatedBoxWidth / 2 - fPaddingX) / fScale, fImageWidth);
+            actualBoxY2 := LIMIT(0.0, (locatedBoxCenterY + locatedBoxHeight / 2 - fPaddingY) / fScale, fImageHeight);
+
+			// convert the two corner points to a struct which TwinCAT Vision can draw
+            actualBoxAsRectangle.nX      := REAL_TO_DINT(actualBoxX1);
+            actualBoxAsRectangle.nY      := REAL_TO_DINT(actualBoxY1);
+            actualBoxAsRectangle.nWidth  := REAL_TO_DINT(actualBoxX2 - actualBoxX1);
+            actualBoxAsRectangle.nHeight := REAL_TO_DINT(actualBoxY2 - actualBoxY1);
+
+			// a box clipped to nothing is dropped
+            IF actualBoxAsRectangle.nWidth > 0 AND actualBoxAsRectangle.nHeight > 0 THEN   
+                hr := F_VN_AppendToContainer_TcVnRectangle_DINT(stElement := actualBoxAsRectangle, ipContainer := candidateBoxes, hrPrev := hr);
+                hr := F_VN_AppendToContainer_REAL(fElement := bestScore, ipContainer := candidateScores, hrPrev := hr);
+                hr := F_VN_AppendToContainer_DINT(nElement := UDINT_TO_DINT(bestScoringClass), ipContainer := candidateClasses, hrPrev := hr);
+            END_IF
+			
+        END_IF
+    END_FOR
+
+    // non-max suppression (class-aware: a box only suppresses boxes of its own class)
+    hr := F_VN_NonMaxSuppressionExp(
+        ipBoundingBoxes := candidateBoxes,
+        ipScores := candidateScores,
+        ipClassIndcies := candidateClasses,
+        ipDestIndcies := keptIndices,
+        fScoreThreshold := SCORE_THRESHOLD,
+        fOverlapThreshold := OVERLAP_THRESHOLD,
+        fEta := 1.0,
+        nTopK := 0,
+        hrPrev := hr
+	);
+
+    // copy the surviving detections into the result containers
+    keptCount := 0;
+    hr := F_VN_GetNumberOfElements(
+		ipContainer := keptIndices,
+		nNumberOfElements := keptCount,
+		hrPrev := hr
+	);
+
+    IF keptCount > 0 THEN
+        FOR k := 0 TO keptCount - 1 DO
+			// first get the index stored in the keptIndices container, this is then what we use to collect the other parts and put them in our own set of containers. 
+            hr := F_VN_GetAt_DINT(ipContainer := keptIndices, nElement := keptIndex, nIndex := k, hrPrev := hr);
+			
+			// get the box, score and class
+            hr := F_VN_GetAt_TcVnRectangle_DINT(ipContainer := candidateBoxes, stElement := keptRectangle, nIndex := DINT_TO_ULINT(keptIndex), hrPrev := hr);
+            hr := F_VN_GetAt_REAL(ipContainer := candidateScores, fElement := keptScore, nIndex := DINT_TO_ULINT(keptIndex), hrPrev := hr);
+            hr := F_VN_GetAt_DINT(ipContainer := candidateClasses, nElement := keptClass, nIndex := DINT_TO_ULINT(keptIndex), hrPrev := hr);
+			
+			// put them in our results 
+            hr := F_VN_AppendToContainer_TcVnRectangle_DINT(stElement := keptRectangle, ipContainer := detectionBoxes, hrPrev := hr);
+            hr := F_VN_AppendToContainer_REAL(fElement := keptScore, ipContainer := detectionScores, hrPrev := hr);
+            hr := F_VN_AppendToContainer_DINT(nElement := keptClass, ipContainer := detectionClasses, hrPrev := hr);
+        END_FOR
+    END_IF
+	
+END_IF
+
+FW_SafeRelease(ADR(candidateBoxes));
+FW_SafeRelease(ADR(candidateScores));
+FW_SafeRelease(ADR(candidateClasses));
+FW_SafeRelease(ADR(keptIndices));
+
+// update the detections found
+detectionsFoundCount := 0;
+IF SUCCEEDED(hr) AND detectionBoxes <> 0 THEN 
+	detectionBoxes.GetElementNum(detectionsFoundCount); 
+END_IF
+
+// =====================================================================================
+// DRAW THE RESULTS
+// =====================================================================================
+hr := F_VN_CopyImage(ipSrcImage := cameraImage, ipDestImage := annotatedImage, hrPrev := S_OK);
+
+IF detectionsFoundCount > 0 THEN
+	
+	// for each of the detections...
+    FOR k := 0 TO detectionsFoundCount - 1 DO
+		
+		// stop if any of the previous steps had a failure
+        IF FAILED(hr) THEN 
+			EXIT; 
+		END_IF
+		
+        hr := F_VN_GetAt_TcVnRectangle_DINT(ipContainer := detectionBoxes, stElement := detectedBox, nIndex := k, hrPrev := hr);
+        hr := F_VN_GetAt_REAL(ipContainer := detectionScores, fElement := detectedScore, nIndex := k, hrPrev := hr);
+        hr := F_VN_GetAt_DINT(ipContainer := detectionClasses, nElement := detectedClass, nIndex := k, hrPrev := hr);
+
+        // colour and class name
+        boxColor := colorPalette[detectedClass];
+		textColour := TextColorFor(boxColor);
+		
+		// create the label
+        boxLabel := CONCAT3(labels[detectedClass], ' ', FormatScore(detectedScore));
+		
+		// draw the rectangle
+        hr := F_VN_DrawRectangle_TcVnRectangle_DINT(stRectangle := detectedBox, ipDestImage := annotatedImage, aColor := boxColor, nThickness := 2, hrPrev := hr);
+		
+		// make sure the label fits correctly to the box
+		labelX := DINT_TO_UDINT(MAX(detectedBox.nX, 0));
+		IF detectedBox.nY - 4 < LABEL_HEIGHT THEN
+			labelY := DINT_TO_UDINT(detectedBox.nY + LABEL_HEIGHT);
+		ELSE 
+			labelY := DINT_TO_UDINT(detectedBox.nY - 4);
+		END_IF
+		
+		// draw the label
+        hr := F_VN_PutLabelExp(
+            sText := boxLabel,
+            ipDestImage := annotatedImage,
+            nX := labelX,
+            nY := labelY,
+            fFontScale := 0.5,
+            nThickness := 1,
+            eFontType := ETcVnFontType.TCVN_FT_HERSHEY_SIMPLEX,
+            aFontColor := textColour,
+            aBackgroundColor := boxColor,
+            eLineType := ETcVnLineType.TCVN_LT_8_CONNECTED,
+            hrPrev := hr);
+    END_FOR
+END_IF
+
+// hand the annotated image to the ADS Image Watch
+F_VN_CopyIntoDisplayableImage(ipSrcImage := annotatedImage, ipDestImage := annotatedDisplayImage, hrPrev := S_OK);]]></ST>
+    </Implementation>
+  </POU>
+</TcPlcObject>
